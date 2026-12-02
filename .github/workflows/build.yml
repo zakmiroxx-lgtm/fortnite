@@ -14,18 +14,65 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Unpack zip if present
+      - name: Debug workspace
         shell: pwsh
         run: |
-          if (Test-Path "FortniteExternalBot.zip") {
-            Write-Host "Found FortniteExternalBot.zip — unpacking..."
-            Expand-Archive -Path "FortniteExternalBot.zip" -DestinationPath "." -Force
-          } elseif (Test-Path "FortniteExternalBot/src/main.cpp") {
-            Write-Host "Source tree already present — skip unpack"
-          } else {
-            Write-Error "Neither FortniteExternalBot.zip nor FortniteExternalBot/src found"
-            exit 1
+          Write-Host "=== WORKSPACE ROOT ==="
+          Get-ChildItem -Force | Format-Table Name, Mode, Length
+          Write-Host "=== RECURSIVE (depth 3) ==="
+          Get-ChildItem -Recurse -Depth 3 | Select-Object FullName | Format-Table -AutoSize
+
+      - name: Locate source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # 1) already extracted tree
+          $main = Get-ChildItem -Path . -Recurse -Filter "main.cpp" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match 'FortniteExternalBot[\\/]src[\\/]main\.cpp$' } |
+                  Select-Object -First 1
+
+          if ($main) {
+            $srcRoot = $main.Directory.Parent.FullName
+            Write-Host "Found source tree: $srcRoot"
+            echo "SRC_ROOT=$srcRoot" >> $env:GITHUB_ENV
+            exit 0
           }
+
+          # 2) zip (both names)
+          $zip = Get-ChildItem -Path . -Recurse -Include "FortniteExternalBot-GitHub.zip","FortniteExternalBot.zip" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+
+          if ($zip) {
+            Write-Host "Found zip: $($zip.FullName) — unpacking"
+            Expand-Archive -Path $zip.FullName -DestinationPath . -Force
+
+            $main2 = Get-ChildItem -Path . -Recurse -Filter "main.cpp" -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match 'src[\\/]main\.cpp$' } |
+                     Select-Object -First 1
+            if (-not $main2) {
+              Write-Error "Zip unpacked but main.cpp not found"
+              exit 1
+            }
+            $srcRoot = $main2.Directory.Parent.FullName
+            Write-Host "Source after unpack: $srcRoot"
+            echo "SRC_ROOT=$srcRoot" >> $env:GITHUB_ENV
+            exit 0
+          }
+
+          # 3) any CMakeLists.txt
+          $cmake = Get-ChildItem -Path . -Recurse -Filter "CMakeLists.txt" -ErrorAction SilentlyContinue |
+                   Select-Object -First 1
+          if ($cmake) {
+            $srcRoot = $cmake.Directory.FullName
+            Write-Host "Fallback CMake project: $srcRoot"
+            echo "SRC_ROOT=$srcRoot" >> $env:GITHUB_ENV
+            exit 0
+          }
+
+          Write-Error "Could not find source or zip"
+          Get-ChildItem -Force | Format-Table
+          exit 1
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -33,16 +80,19 @@ jobs:
           arch: x64
 
       - name: Configure CMake
-        working-directory: FortniteExternalBot
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        shell: pwsh
+        run: cmake -B "$env:SRC_ROOT/build" -G "Visual Studio 17 2022" -A x64 -S "$env:SRC_ROOT"
 
       - name: Build Release
-        working-directory: FortniteExternalBot
-        run: cmake --build build --config Release
+        shell: pwsh
+        run: cmake --build "$env:SRC_ROOT/build" --config Release
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: FortniteExternalBot-exe
-          path: FortniteExternalBot/build/bin/Release/FortniteExternalBot.exe
+          path: |
+            **/FortniteExternalBot.exe
+            **/bin/Release/*.exe
+            **/Release/*.exe
           if-no-files-found: error
